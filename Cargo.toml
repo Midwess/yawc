@@ -54,6 +54,7 @@ wasm = [
 ]
 # WebSockets over HTTP/2 (RFC 8441)
 http2 = ["hyper/http2", "dep:h2"]
+io-uring = ["dep:httparse", "dep:reusable-box-future", "dep:tokio-uring"]
 
 # Examples configuration
 [[example]]
@@ -117,6 +118,11 @@ test = false
 
 [[example]]
 name = "socks5"
+test = false
+
+[[example]]
+name = "echo_server_uring"
+required-features = ["io-uring"]
 test = false
 
 # ==============================================================================
@@ -197,6 +203,11 @@ smol = { version = "2.0.2", optional = true }
 flate2 = "1"
 crossbeam-queue = "0.3"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+httparse = { version = "1", optional = true }
+reusable-box-future = { version = "0.2", optional = true }
+tokio-uring = { version = "0.5", features = ["bytes"], optional = true }
+
 # ==============================================================================
 # Development dependencies
 # ==============================================================================
@@ -241,3 +252,5 @@ harness = false
 [[bench]]
 name = "connection_memory"
 harness = false
+
+[workspace]

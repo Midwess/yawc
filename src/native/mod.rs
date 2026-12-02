@@ -121,6 +121,8 @@ mod socks5;
 mod split;
 pub mod streaming;
 mod upgrade;
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+pub mod uring;
 
 use crate::{codec, compression, frame, streaming::Streaming, Result, WebSocketError};
 
@@ -157,6 +159,7 @@ use futures_util::{
     task::{waker_ref, ArcWake, AtomicWaker},
     Sink, SinkExt, Stream,
 };
+use streaming::FrameTransport;
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
 use tokio_rustls::rustls::{self, pki_types::TrustAnchor};
 use tokio_util::codec::Framed;
@@ -752,8 +755,8 @@ impl FragmentLayer {
 ///     Ok(())
 /// }
 /// ```
-pub struct WebSocket<S> {
-    streaming: Streaming<S>,
+pub struct WebSocket<S, F = Framed<S, Codec>> {
+    streaming: Streaming<S, F>,
     check_utf8: bool,
     /// Handles fragmentation and defragmentation of frames
     fragment_layer: FragmentLayer,
@@ -946,11 +949,33 @@ async fn http1_upgrade<S>(
     url: Url,
     io: S,
     options: Options,
-    mut builder: HttpRequestBuilder,
+    builder: HttpRequestBuilder,
 ) -> Result<(Upgraded, Negotiation)>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
+    let (req, key) = http1_request(&url, &options, builder);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
+
+    spawn_connection(async move {
+        if let Err(err) = conn.with_upgrades().await {
+            log::debug!("http1 connection closed: {err:?}");
+        }
+    });
+
+    let mut response = sender.send_request(req).await?;
+    let negotiated = verify(&response, &key, options)?;
+
+    let upgraded = hyper::upgrade::on(&mut response).await?;
+
+    Ok((upgraded, negotiated))
+}
+
+fn http1_request(
+    url: &Url,
+    options: &Options,
+    mut builder: HttpRequestBuilder,
+) -> (Request<Empty<Bytes>>, String) {
     if !builder
         .headers_ref()
         .expect("header")
@@ -989,20 +1014,7 @@ where
             .insert(header::SEC_WEBSOCKET_EXTENSIONS, header_value);
     }
 
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
-
-    spawn_connection(async move {
-        if let Err(err) = conn.with_upgrades().await {
-            log::debug!("http1 connection closed: {err:?}");
-        }
-    });
-
-    let mut response = sender.send_request(req).await?;
-    let negotiated = verify(&response, &key, options)?;
-
-    let upgraded = hyper::upgrade::on(&mut response).await?;
-
-    Ok((upgraded, negotiated))
+    (req, key)
 }
 
 /// Drives a hyper connection in the background on whichever runtime is enabled.
@@ -1115,7 +1127,19 @@ impl WebSocket<HttpStream> {
         options: Options,
     ) -> UpgradeResult {
         let request = request.borrow_mut();
+        let (response, negotiation) = Self::upgrade_response(request, &options)?;
+        let stream = UpgradeFut {
+            inner: hyper::upgrade::on(request),
+            negotiation: Some(negotiation),
+        };
 
+        Ok((response, stream))
+    }
+
+    fn upgrade_response<B>(
+        request: &Request<B>,
+        options: &Options,
+    ) -> Result<(Response<Empty<Bytes>>, Negotiation)> {
         // Only the opening line of the response depends on which handshake was used.
         let builder = Self::handshake_response(request)?;
 
@@ -1140,12 +1164,8 @@ impl WebSocket<HttpStream> {
             .body(Empty::new())
             .expect("bug: failed to build response");
 
-        let stream = UpgradeFut {
-            inner: hyper::upgrade::on(request),
-            negotiation: Some(Negotiation::new(extensions, &options, Role::Server)?),
-        };
-
-        Ok((response, stream))
+        let negotiation = Negotiation::new(extensions, options, Role::Server)?;
+        Ok((response, negotiation))
     }
 
     /// Starts the handshake response for whichever handshake the request used.
@@ -1177,15 +1197,12 @@ impl WebSocket<HttpStream> {
 
 // ======== Generic WebSocket implementation =============
 
-impl<S> WebSocket<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+impl<S, F: FrameTransport> WebSocket<S, F> {
     /// Splits the [`WebSocket`] into its low-level components for advanced usage.
     ///
     /// # Safety
     /// This function is unsafe because it splits ownership of shared state.
-    pub unsafe fn split_stream(self) -> (Framed<S, Codec>, ReadHalf, WriteHalf) {
+    pub unsafe fn split_stream(self) -> (F, ReadHalf, WriteHalf) {
         self.streaming.split_stream()
     }
 
@@ -1218,12 +1235,30 @@ where
     /// See [`Streaming`] documentation and
     /// [`examples/streaming.rs`](https://github.com/infinitefield/yawc/blob/master/examples/streaming.rs)
     /// for more details.
-    pub fn into_streaming(self) -> Streaming<S> {
+    pub fn into_streaming(self) -> Streaming<S, F> {
         self.streaming
     }
 
     /// Polls for the next frame in the WebSocket stream.
     pub fn poll_next_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<Frame>> {
+        self.poll_message(cx, |stream, cx, limit| {
+            stream
+                .poll_next_frame_with_limit(cx, limit)
+                .map(|result| result.map(Some))
+        })
+        .map(|result| result.map(|frame| frame.expect("socket read produces a frame")))
+    }
+
+    #[inline]
+    fn poll_message(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut read: impl FnMut(
+            &mut Streaming<S, F>,
+            &mut Context<'_>,
+            usize,
+        ) -> Poll<Result<Option<Frame>>>,
+    ) -> Poll<Result<Option<Frame>>> {
         loop {
             if let Some(err) = self.read_error.take() {
                 if self
@@ -1236,11 +1271,16 @@ where
                 }
                 return Poll::Ready(Err(err));
             }
-            let frame = ready!(self
-                .streaming
-                .poll_next_frame_with_limit(cx, self.fragment_layer.remaining_read_capacity()))?;
+            let Some(frame) = ready!(read(
+                &mut self.streaming,
+                cx,
+                self.fragment_layer.remaining_read_capacity(),
+            ))?
+            else {
+                return Poll::Ready(Ok(None));
+            };
             match self.on_frame(frame) {
-                Ok(Some(ok)) => break Poll::Ready(Ok(ok)),
+                Ok(Some(ok)) => break Poll::Ready(Ok(Some(ok))),
                 Ok(None) => continue,
                 Err(err) => {
                     self.streaming.fail(&err);
@@ -1255,6 +1295,21 @@ where
         poll_fn(|cx| self.poll_next_frame(cx)).await
     }
 
+    fn with_streaming(streaming: Streaming<S, F>, opts: &Negotiation) -> Self {
+        Self {
+            streaming,
+            check_utf8: opts.utf8,
+            fragment_layer: FragmentLayer::new(
+                opts.fragmentation.as_ref().and_then(|f| f.fragment_size),
+                opts.max_read_buffer,
+                opts.fragmentation.as_ref().and_then(|f| f.timeout),
+            ),
+            read_error: None,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocket<S> {
     /// Wraps a stream that has already completed a WebSocket handshake.
     ///
     /// Use this when something else performed the handshake and handed back a byte
@@ -1333,18 +1388,11 @@ where
     /// The `read_buf` parameter should contain any bytes that were read from the stream
     /// during the HTTP upgrade but weren't consumed (leftover data after the HTTP response).
     pub(crate) fn new(role: Role, stream: S, read_buf: Bytes, opts: Negotiation) -> Self {
-        Self {
-            streaming: Streaming::new(role, stream, read_buf, &opts),
-            check_utf8: opts.utf8,
-            fragment_layer: FragmentLayer::new(
-                opts.fragmentation.as_ref().and_then(|f| f.fragment_size),
-                opts.max_read_buffer,
-                opts.fragmentation.as_ref().and_then(|f| f.timeout),
-            ),
-            read_error: None,
-        }
+        Self::with_streaming(Streaming::new(role, stream, read_buf, &opts), &opts)
     }
+}
 
+impl<S, F: FrameTransport> WebSocket<S, F> {
     fn on_frame(&mut self, frame: Frame) -> Result<Option<Frame>> {
         let frame = match self.fragment_layer.assemble_incoming(frame)? {
             Some(frame) => frame,
@@ -1366,10 +1414,7 @@ where
     }
 }
 
-impl<S> Stream for WebSocket<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+impl<S, F: FrameTransport> Stream for WebSocket<S, F> {
     type Item = Frame;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1381,10 +1426,7 @@ where
     }
 }
 
-impl<S> Sink<Frame> for WebSocket<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+impl<S, F: FrameTransport> Sink<Frame> for WebSocket<S, F> {
     type Error = WebSocketError;
 
     fn poll_ready(
@@ -1424,10 +1466,7 @@ where
     }
 }
 
-impl<S> WebSocket<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+impl<S, F: FrameTransport> WebSocket<S, F> {
     fn poll_flush_fragments(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         while self.fragment_layer.has_outgoing_fragments() {
             ready!(self.streaming.poll_ready_unpin(cx))?;

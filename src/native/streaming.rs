@@ -51,6 +51,7 @@
 use std::{
     collections::VecDeque,
     future::poll_fn,
+    marker::PhantomData,
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
@@ -64,7 +65,45 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Framed, FramedParts};
 
 /// The buffer size tokio-util starts `Framed` with, used when none is configured.
-const DEFAULT_BUFFER_CAPACITY: usize = 8 * 1024;
+pub(super) const DEFAULT_BUFFER_CAPACITY: usize = 8 * 1024;
+
+#[doc(hidden)]
+pub trait FrameTransport:
+    Stream<Item = Result<Frame>> + Sink<Frame, Error = WebSocketError> + Unpin
+{
+    fn read_buffer(&self) -> &BytesMut;
+    fn read_buffer_mut(&mut self) -> &mut BytesMut;
+    fn write_buffer(&self) -> &BytesMut;
+    fn write_buffer_mut(&mut self) -> &mut BytesMut;
+    fn backpressure_boundary(&self) -> usize;
+
+    #[inline]
+    fn has_write_capacity(&self) -> bool {
+        self.write_buffer().len() < self.backpressure_boundary()
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> FrameTransport for Framed<S, Codec> {
+    fn read_buffer(&self) -> &BytesMut {
+        self.read_buffer()
+    }
+
+    fn read_buffer_mut(&mut self) -> &mut BytesMut {
+        self.read_buffer_mut()
+    }
+
+    fn write_buffer(&self) -> &BytesMut {
+        self.write_buffer()
+    }
+
+    fn write_buffer_mut(&mut self) -> &mut BytesMut {
+        self.write_buffer_mut()
+    }
+
+    fn backpressure_boundary(&self) -> usize {
+        self.backpressure_boundary()
+    }
+}
 
 use crate::{
     codec::Codec,
@@ -150,8 +189,9 @@ use crate::{
 ///
 /// This allows compressed data to be processed incrementally without waiting
 /// for the complete message.
-pub struct Streaming<S> {
-    stream: Framed<S, Codec>,
+pub struct Streaming<S, F = Framed<S, Codec>> {
+    stream: F,
+    socket: PhantomData<fn() -> S>,
     // Reading state
     read_half: ReadHalf,
     // Writing state
@@ -203,8 +243,15 @@ where
             framed.set_backpressure_boundary(boundary);
         }
 
+        Self::with_transport(framed, negotiated)
+    }
+}
+
+impl<S, F: FrameTransport> Streaming<S, F> {
+    pub(super) fn with_transport(stream: F, negotiated: &Negotiation) -> Self {
         Self {
-            stream: framed,
+            stream,
+            socket: PhantomData,
             read_half: ReadHalf::new(),
             write_half: WriteHalf::new(),
             wake_proxy: Arc::new(WakeProxy::default()),
@@ -246,7 +293,7 @@ where
     ///
     /// See [`examples/streaming.rs`](https://github.com/infinitefield/yawc/blob/master/examples/streaming.rs)
     /// for a complete example of using `split_stream()` for low-level frame processing.
-    pub unsafe fn split_stream(self) -> (Framed<S, Codec>, ReadHalf, WriteHalf) {
+    pub unsafe fn split_stream(self) -> (F, ReadHalf, WriteHalf) {
         (self.stream, self.read_half, self.write_half)
     }
 
@@ -288,12 +335,7 @@ where
                     self.read_half.poll_frame(&mut self.stream, cx)
                 })
         };
-        let res = res.map(|res| {
-            res.and_then(|frame| {
-                self.release_read_buffer(frame.payload.len());
-                self.on_frame(frame, max_read_buffer)
-            })
-        });
+        let res = res.map(|res| res.and_then(|frame| self.finish_frame(frame, max_read_buffer)));
         match res {
             Poll::Ready(Ok(frame)) => Poll::Ready(Ok(frame)),
             Poll::Ready(Err(WebSocketError::ConnectionClosed)) => {
@@ -309,6 +351,12 @@ where
                 Poll::Pending
             }
         }
+    }
+
+    #[inline]
+    fn finish_frame(&mut self, frame: Frame, max_read_buffer: usize) -> Result<Frame> {
+        self.release_read_buffer(frame.payload.len());
+        self.on_frame(frame, max_read_buffer)
     }
 
     /// Gives back the memory a frame larger than the read buffer made it grow to.
@@ -464,10 +512,40 @@ where
     }
 }
 
-impl<S> Stream for Streaming<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+impl Streaming<tokio_uring::net::TcpStream, super::uring::UringFramed> {
+    pub(super) fn poll_buffered_frame_with_limit(
+        &mut self,
+        cx: &mut Context<'_>,
+        max_read_buffer: usize,
+    ) -> Poll<Result<Option<Frame>>> {
+        let result = if self.read_half.is_closed {
+            Err(WebSocketError::ConnectionClosed)
+        } else {
+            self.stream.decode_buffered().and_then(|frame| {
+                frame
+                    .map(|frame| {
+                        let frame = self.read_half.process_frame(frame);
+                        self.finish_frame(frame, max_read_buffer)
+                    })
+                    .transpose()
+            })
+        };
+        match result {
+            Ok(Some(frame)) => Poll::Ready(Ok(Some(frame))),
+            result @ (Ok(None) | Err(WebSocketError::ConnectionClosed)) => {
+                ready!(self.poll_flush_obligated(ContextKind::Read, cx))?;
+                Poll::Ready(result)
+            }
+            Err(error) => {
+                self.fail(&error);
+                Poll::Ready(Err(error))
+            }
+        }
+    }
+}
+
+impl<S, F: FrameTransport> Stream for Streaming<S, F> {
     type Item = Frame;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -479,10 +557,7 @@ where
     }
 }
 
-impl<S> Sink<Frame> for Streaming<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+impl<S, F: FrameTransport> Sink<Frame> for Streaming<S, F> {
     type Error = WebSocketError;
 
     fn poll_ready(
@@ -490,9 +565,7 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<std::result::Result<(), Self::Error>> {
         let this = self.get_mut();
-        if this.obligated_sends.is_empty()
-            && !this.flush_sends
-            && this.stream.write_buffer().len() < this.stream.backpressure_boundary()
+        if this.obligated_sends.is_empty() && !this.flush_sends && this.stream.has_write_capacity()
         {
             // Framed can accept another frame without polling the transport.
             return this.write_half.poll_ready(&mut this.stream, cx);

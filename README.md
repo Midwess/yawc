@@ -84,6 +84,7 @@ Optional Cargo features:
 | `axum` | Axum server integration |
 | `reqwest` | reqwest HTTP client integration |
 | `http2` | WebSocket extended CONNECT over HTTP/2 |
+| `io-uring` | Plain HTTP/1.1 WebSockets on a caller-owned `tokio-uring` runtime (Linux) |
 | `wasm` | Browser WebSocket support on WebAssembly targets |
 | `simd` | SIMD UTF-8 validation |
 | `zlib` | Compression window-bit controls |
@@ -95,6 +96,15 @@ to omit the TLS dependencies. If you disable defaults and use `with_connector`, 
 Native `WebSocket::connect` calls to `wss://` URLs fail before dialing when TLS is
 disabled or no connector or fallback provider is configured. Browser WebSockets and
 caller-supplied TLS streams do not require yawc's `tls` feature.
+
+On Linux, `yawc::uring::accept` and `yawc::uring::handshake` take a
+`tokio_uring::net::TcpStream` for plain HTTP/1.1 WebSockets. Run them inside the
+application's `tokio-uring` runtime. For multiple workers, create one runtime
+per OS thread and keep each connection on its accepting worker. The ring submits
+the codec's owned frame buffers directly. See [the echo example](examples/echo_server_uring.rs).
+For batched replies, start with `next_frame`, then use `next_buffered_frame` to
+drain messages already in memory before flushing. The next `next_frame` call
+resumes socket reads.
 
 Browser WebSocket support requires the `wasm` feature:
 

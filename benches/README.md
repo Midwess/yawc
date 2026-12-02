@@ -21,6 +21,21 @@ For a local baseline without a network listener, use `--unix` instead of
 after each sample. Compare results only within the same transport.
 Generated measurements belong in `target/comparison/` or the ignored `benches/results/` directory.
 
+To compare YAWC's Tokio and io_uring transports on Linux over the same TCP workload, run:
+
+```sh
+python3 benches/comparison/build.py --rust-only --io-uring
+python3 benches/comparison/run.py --bind-ip ::1 \
+  --libraries yawc-batched yawc-uring-batched --case-index 1 5 9 14 \
+  --output target/comparison/io-uring.json
+```
+
+Cases 16 and 17 run with 1,024 connections. Raise the open-file limit above 1,024
+before starting the runner for those cases. Use `yawc-buffered-32k` and
+`yawc-uring-buffered-32k` to compare both transports with a 32 KiB read buffer.
+`yawc-uring-drain-32k` drains buffered messages and flushes replies before submitting
+the next receive.
+
 Beast uses one Asio worker per available logical CPU by default; the other servers
 use one event-loop thread. Compression and TLS are disabled.
 TCP runs enable TCP_NODELAY. The common client validates the HTTP upgrade and

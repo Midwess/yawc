@@ -97,8 +97,8 @@
 //! 2. **Borrowing Rules**: Rust's ownership system ensures only one task can access each
 //!    half at a time, preventing data races at compile time.
 //!
-//! 3. **Send + Sync**: Both halves implement `Send`, allowing them to be moved across
-//!    thread boundaries safely.
+//! 3. **Thread affinity**: Both halves can move across threads when the transport is
+//!    `Send`. With io_uring, poll both halves on the worker that owns the connection.
 //!
 //! 4. **Protocol Correctness**: Each half maintains its own protocol state (fragmentation,
 //!    compression windows) ensuring WebSocket protocol correctness even with concurrent
@@ -253,46 +253,46 @@ impl ReadHalf {
             }
         };
 
-        match res {
-            Ok(mut frame) => {
-                #[cfg(test)]
-                println!(
-                    "<<Incoming<< OpCode={:?} Fin={} Payload={}",
-                    frame.opcode,
-                    frame.fin,
-                    frame.payload.len()
-                );
+        Poll::Ready(res.map(|frame| self.process_frame(frame)))
+    }
 
-                // Remove mask immediately
-                frame.mask = None;
+    #[inline]
+    pub(super) fn process_frame(&mut self, mut frame: Frame) -> Frame {
+        #[cfg(test)]
+        println!(
+            "<<Incoming<< OpCode={:?} Fin={} Payload={}",
+            frame.opcode,
+            frame.fin,
+            frame.payload.len()
+        );
 
-                // Mark connection as closed if we receive a close frame
-                if frame.opcode == OpCode::Close {
-                    // don't do `self.is_closed = frame.opcode == OpCode::Close`
-                    self.is_closed = true;
-                }
+        // Remove mask immediately
+        frame.mask = None;
 
-                // the frame is considered compressed if it is compressed (of course)
-                // OR it's not a control frame and it's within a compressed frame.
-                frame.is_compressed =
-                    frame.is_compressed || (!frame.opcode.is_control() && self.compressed_stream);
-
-                // If the ocde is Text or Binary, and it is the first of a compressed sequence of fragmented frames
-                if (frame.opcode == OpCode::Text || frame.opcode == OpCode::Binary)
-                    && !frame.is_fin()
-                    && frame.is_compressed
-                {
-                    self.compressed_stream = true;
-                }
-                // If the continuation frame is the last.
-                if (frame.opcode == OpCode::Continuation) && frame.is_fin() {
-                    self.compressed_stream = false;
-                }
-
-                Poll::Ready(Ok(frame))
-            }
-            Err(err) => Poll::Ready(Err(err)),
+        // Mark connection as closed if we receive a close frame
+        if frame.opcode == OpCode::Close {
+            // don't do `self.is_closed = frame.opcode == OpCode::Close`
+            self.is_closed = true;
         }
+
+        // the frame is considered compressed if it is compressed (of course)
+        // OR it's not a control frame and it's within a compressed frame.
+        frame.is_compressed =
+            frame.is_compressed || (!frame.opcode.is_control() && self.compressed_stream);
+
+        // If the ocde is Text or Binary, and it is the first of a compressed sequence of fragmented frames
+        if (frame.opcode == OpCode::Text || frame.opcode == OpCode::Binary)
+            && !frame.is_fin()
+            && frame.is_compressed
+        {
+            self.compressed_stream = true;
+        }
+        // If the continuation frame is the last.
+        if (frame.opcode == OpCode::Continuation) && frame.is_fin() {
+            self.compressed_stream = false;
+        }
+
+        frame
     }
 
     /// Convenience method to read the next frame from the stream.

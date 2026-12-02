@@ -36,9 +36,13 @@ def dependency(repo, revision):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rust-only", action="store_true")
+    parser.add_argument("--io-uring", action="store_true", help="build the Linux io_uring server variants")
     args = parser.parse_args()
     BUILD.mkdir(parents=True, exist_ok=True)
-    run(["cargo", "build", "--release", "--locked", "--manifest-path", str(HERE / "Cargo.toml")])
+    rust = ["cargo", "build", "--release", "--locked", "--manifest-path", str(HERE / "Cargo.toml")]
+    if args.io_uring:
+        rust.extend(["--features", "io-uring"])
+    run(rust)
     if not args.rust_only:
         uws = dependency("uWebSockets", UWS)
         sockets = dependency("uSockets", USOCKETS)
@@ -54,10 +58,12 @@ def main():
         "rust_lock_sha256": hashlib.sha256((HERE / "Cargo.lock").read_bytes()).hexdigest(),
         "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
         "custom_rust_flags": bool(os.environ.get("RUSTFLAGS")),
+        "io_uring": args.io_uring,
         "cpp_flags": "-O3 -DNDEBUG -std=c++20 -pthread; uSockets WITH_LTO=0",
     }
     # Keep only version numbers, never compiler configuration paths or host details.
-    metadata["g++"] = subprocess.check_output([os.environ.get("CXX", "g++"), "-dumpfullversion"], text=True).strip()
+    if not args.rust_only:
+        metadata["g++"] = subprocess.check_output([os.environ.get("CXX", "g++"), "-dumpfullversion"], text=True).strip()
     boost_version = Path("/usr/include/boost/version.hpp")
     if boost_version.exists():
         import re

@@ -1,4 +1,9 @@
-use std::{env, net::SocketAddr};
+use std::{
+    env,
+    future::poll_fn,
+    net::SocketAddr,
+    task::{Context, Poll},
+};
 
 use anyhow::{bail, ensure, Result};
 use bytes::Bytes;
@@ -12,7 +17,7 @@ use tokio::{
     net::{TcpListener, UnixListener},
 };
 use tokio_tungstenite::tungstenite::Message;
-use yawc::{Frame, OpCode, Options, WebSocket};
+use yawc::{streaming::FrameTransport, Frame, OpCode, Options, WebSocket};
 
 #[path = "server/telemetry.rs"]
 mod telemetry;
@@ -45,6 +50,70 @@ fn yawc_reply(frame: Frame, workload: Workload, state: &mut TelemetryState) -> R
     Ok(Frame::binary(state.acknowledge_buffered(frame.payload())?))
 }
 
+fn yawc_options(library: Library) -> Options {
+    let options = Options::default()
+        .with_utf8()
+        .without_compression()
+        .with_no_delay();
+    if let Library::YawcBuffered(capacity) = library {
+        return options
+            .with_read_buffer_capacity(capacity)
+            .with_backpressure_boundary(64 * 1024);
+    }
+    options
+}
+
+async fn yawc_connection<S, F: FrameTransport>(
+    mut ws: WebSocket<S, F>,
+    library: Library,
+    workload: Workload,
+    next_buffered: impl Fn(&mut WebSocket<S, F>, &mut Context<'_>) -> Poll<yawc::Result<Option<Frame>>>,
+) -> Result<()> {
+    let mut state = TelemetryState::default();
+    if matches!(library, Library::YawcBatched | Library::YawcBuffered(_)) {
+        loop {
+            let mut frame = ws.next_frame().await?;
+            for index in 0..32 {
+                match frame.opcode() {
+                    OpCode::Text | OpCode::Binary => {
+                        ws.feed(yawc_reply(frame, workload, &mut state)?).await?
+                    }
+                    OpCode::Close => {
+                        ws.close().await?;
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+                if index == 31 {
+                    break;
+                }
+                match poll_fn(|cx| next_buffered(&mut ws, cx)).await? {
+                    Some(next) => frame = next,
+                    None => break,
+                }
+            }
+            ws.flush().await?;
+        }
+    }
+    loop {
+        let frame = ws.next_frame().await?;
+        match frame.opcode() {
+            OpCode::Text | OpCode::Binary => {
+                ws.send(yawc_reply(frame, workload, &mut state)?).await?
+            }
+            OpCode::Close => return Ok(()),
+            _ => {}
+        }
+    }
+}
+
+fn poll_immediate_frame<S, F: FrameTransport>(
+    ws: &mut WebSocket<S, F>,
+    _: &mut Context<'_>,
+) -> Poll<yawc::Result<Option<Frame>>> {
+    Poll::Ready(ws.next_frame().now_or_never().transpose())
+}
+
 async fn upgrade(
     mut req: Request<Incoming>,
     library: Library,
@@ -52,50 +121,10 @@ async fn upgrade(
 ) -> Result<Response<Empty<Bytes>>> {
     match library {
         Library::Yawc | Library::YawcBatched | Library::YawcBuffered(_) => {
-            let mut options = Options::default().with_utf8().without_compression();
-            if let Library::YawcBuffered(capacity) = library {
-                options = options
-                    .with_read_buffer_capacity(capacity)
-                    .with_backpressure_boundary(64 * 1024);
-            }
-            let (response, future) = WebSocket::upgrade_with_options(&mut req, options)?;
+            let (response, future) =
+                WebSocket::upgrade_with_options(&mut req, yawc_options(library))?;
             tokio::spawn(async move {
-                let mut ws = future.await?;
-                let mut state = TelemetryState::default();
-                loop {
-                    let mut frame = ws.next_frame().await?;
-                    if matches!(library, Library::YawcBatched | Library::YawcBuffered(_)) {
-                        for index in 0..32 {
-                            match frame.opcode() {
-                                OpCode::Text | OpCode::Binary => {
-                                    ws.feed(yawc_reply(frame, workload, &mut state)?).await?
-                                }
-                                OpCode::Close => {
-                                    ws.close().await?;
-                                    return Ok::<_, anyhow::Error>(());
-                                }
-                                _ => {}
-                            }
-                            if index == 31 {
-                                break;
-                            }
-                            match ws.next_frame().now_or_never() {
-                                Some(next) => frame = next?,
-                                None => break,
-                            }
-                        }
-                        ws.flush().await?;
-                        continue;
-                    }
-                    match frame.opcode() {
-                        OpCode::Text | OpCode::Binary => {
-                            ws.send(yawc_reply(frame, workload, &mut state)?).await?
-                        }
-                        OpCode::Close => break,
-                        _ => {}
-                    }
-                }
-                Ok::<_, anyhow::Error>(())
+                yawc_connection(future.await?, library, workload, poll_immediate_frame).await
             });
             Ok(response)
         }
@@ -198,14 +227,19 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Ok(())
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let mut args = env::args().skip(1);
-    let library = match args.next().as_deref() {
-        Some("yawc") => Library::Yawc,
-        Some("yawc-batched") => Library::YawcBatched,
+    let name = args.next();
+    let library = match name.as_deref() {
+        Some("yawc" | "yawc-uring") => Library::Yawc,
+        Some("yawc-batched" | "yawc-uring-batched") => Library::YawcBatched,
+        Some("yawc-buffered-32k" | "yawc-uring-buffered-32k" | "yawc-uring-drain-32k") => {
+            Library::YawcBuffered(32 * 1024)
+        }
         Some("yawc-buffered") => Library::YawcBuffered(64 * 1024),
-        Some("yawc-buffered-128k") => Library::YawcBuffered(128 * 1024),
+        Some("yawc-buffered-128k" | "yawc-uring-buffered-128k") => {
+            Library::YawcBuffered(128 * 1024)
+        }
         Some("yawc-buffered-512k") => Library::YawcBuffered(512 * 1024),
         Some("fastwebsockets") => Library::Fastwebsockets,
         Some("tokio-tungstenite") => Library::Tungstenite,
@@ -221,6 +255,34 @@ async fn main() -> Result<()> {
         _ => bail!("expected echo or telemetry workload"),
     };
     ensure!(args.next().is_none(), "unexpected extra argument");
+    if name
+        .as_deref()
+        .is_some_and(|name| name.starts_with("yawc-uring"))
+    {
+        #[cfg(all(target_os = "linux", feature = "io-uring"))]
+        return serve_uring(
+            tcp_address(&address)?,
+            library,
+            workload,
+            name.as_deref() == Some("yawc-uring-drain-32k"),
+        );
+        #[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+        bail!("the io_uring benchmark requires a Linux build with --features io-uring");
+    }
+    serve_tokio(&address, library, workload)
+}
+
+fn tcp_address(address: &str) -> Result<SocketAddr> {
+    let address: SocketAddr = address.parse()?;
+    ensure!(
+        !address.ip().is_unspecified(),
+        "an explicit bind address is required"
+    );
+    Ok(address)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn serve_tokio(address: &str, library: Library, workload: Workload) -> Result<()> {
     if let Some(path) = address.strip_prefix("unix:") {
         let listener = UnixListener::bind(path)?;
         println!("READY unix");
@@ -229,16 +291,44 @@ async fn main() -> Result<()> {
             tokio::spawn(connection(stream, library, workload));
         }
     }
-    let address: SocketAddr = address.parse()?;
-    anyhow::ensure!(
-        !address.ip().is_unspecified(),
-        "an explicit bind address is required"
-    );
-    let listener = TcpListener::bind(address).await?;
+    let listener = TcpListener::bind(tcp_address(address)?).await?;
     println!("READY {}", listener.local_addr()?.port());
     loop {
         let (stream, _) = listener.accept().await?;
         stream.set_nodelay(true)?;
         tokio::spawn(connection(stream, library, workload));
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn serve_uring(
+    address: SocketAddr,
+    library: Library,
+    workload: Workload,
+    drain: bool,
+) -> Result<()> {
+    use yawc::uring::UringWebSocket;
+
+    let runtime = tokio_uring::Runtime::new(&tokio_uring::builder())?;
+    runtime.block_on(async {
+        let listener = tokio_uring::net::TcpListener::bind(address)?;
+        println!("READY {}", listener.local_addr()?.port());
+        loop {
+            let (socket, _) = listener.accept().await?;
+            tokio_uring::spawn(async move {
+                let ws = yawc::uring::accept(socket, yawc_options(library)).await?;
+                if drain {
+                    yawc_connection(
+                        ws,
+                        library,
+                        workload,
+                        UringWebSocket::poll_next_buffered_frame,
+                    )
+                    .await
+                } else {
+                    yawc_connection(ws, library, workload, poll_immediate_frame).await
+                }
+            });
+        }
+    })
 }

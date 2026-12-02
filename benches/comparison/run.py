@@ -36,6 +36,10 @@ CASES = [
     (16, 1024, 16, "telemetry-binary"),
     (16, 20, 16, "telemetry-binary"),
 ]
+HIGH_CONCURRENCY_CASES = [
+    (1024, 20, 1, "binary"),
+    (1024, 1024, 16, "binary"),
+]
 
 
 def digest(path):
@@ -137,7 +141,8 @@ def main():
     parser.add_argument("--beast-cpus", type=int, nargs="+")
     parser.add_argument("--client-cpus", type=int, nargs="+", default=[4, 6])
     parser.add_argument("--smoke", action="store_true")
-    parser.add_argument("--case-index", type=int, nargs="+", choices=range(len(CASES)))
+    all_cases = CASES + HIGH_CONCURRENCY_CASES
+    parser.add_argument("--case-index", type=int, nargs="+", choices=range(len(all_cases)))
     args = parser.parse_args()
     args.beast_cpus = args.beast_cpus or sorted(os.sched_getaffinity(0))
     if not 1 <= args.beast_threads <= 64 or len(args.beast_cpus) < args.beast_threads:
@@ -162,11 +167,18 @@ def main():
     caches = [last_level_cache(Path(f"/sys/devices/system/cpu/cpu{cpu}")) for cpu in cpus]
     address = "unix:" if args.unix else f"[{args.bind_ip}]:0"
     commands = {name: [str(RUST / "server"), name, address]
-                for name in ["yawc", "yawc-batched", "yawc-buffered", "yawc-buffered-128k", "yawc-buffered-512k", "tokio-tungstenite", "tokio-tungstenite-batched", "fastwebsockets"]}
+                for name in ["yawc", "yawc-batched", "yawc-buffered-32k", "yawc-buffered", "yawc-buffered-128k", "yawc-buffered-512k", "tokio-tungstenite", "tokio-tungstenite-batched", "fastwebsockets"]}
+    build = json.loads((BUILD / "build.json").read_text())
+    if not args.unix and build.get("io_uring"):
+        for name in ["yawc-uring", "yawc-uring-batched", "yawc-uring-buffered-32k", "yawc-uring-buffered-128k", "yawc-uring-drain-32k"]:
+            commands[name] = [str(RUST / "server"), name, address]
     cpp_address = "unix:" if args.unix else str(args.bind_ip)
     commands.update({"uWebSockets": [str(BUILD / "uws"), cpp_address],
                      "Boost.Beast": [str(BUILD / "beast"), cpp_address]})
     if args.baseline_server:
+        if not args.unix and build.get("io_uring"):
+            for name in ["yawc-uring-buffered-32k", "yawc-uring-drain-32k"]:
+                commands[name + "-before"] = [str(args.baseline_server.resolve()), name, address]
         commands["yawc-before"] = [str(args.baseline_server.resolve()), "yawc", address]
         commands["yawc-batched-before"] = [str(args.baseline_server.resolve()), "yawc-batched", address]
         commands["yawc-buffered-before"] = [str(args.baseline_server.resolve()), "yawc-buffered", address]
@@ -177,7 +189,7 @@ def main():
         parser.error("output already exists; choose a new baseline name")
     cases = CASES[:1] if args.smoke else CASES
     if args.case_index is not None:
-        cases = [CASES[index] for index in args.case_index]
+        cases = [all_cases[index] for index in args.case_index]
     schedule = [(repeat, name, case) for repeat in range(args.repeats)
                 for case in cases for name in args.libraries]
     random.Random(6455).shuffle(schedule)
@@ -192,7 +204,7 @@ def main():
         "shared_last_level_cache": len(set(caches)) == 1,
         "transport": "Unix sockets" if args.unix else "IPv6 TCP",
         "tls": False, "compression": False,
-        "build": json.loads((BUILD / "build.json").read_text()),
+        "build": build,
         "binary_sha256": {name: digest(Path(commands[name][0])) for name in args.libraries},
         "load_sha256": digest(args.load_generator),
         "source_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
